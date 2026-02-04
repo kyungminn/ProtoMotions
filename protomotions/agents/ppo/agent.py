@@ -246,7 +246,13 @@ class PPO(BaseAgent):
             next_obs_td, actions, rewards, dones, terminated, done_indices, extras, step
         )
 
-        # Use model forward to get next value
+        # Compute motion embedding if critic needs it (PBHC style)
+        # Actor's mu (MultiInputModule) produces motion_embedding as intermediate output
+        if "motion_embedding" in self.model._critic.in_keys:
+            # Run actor's mu to get motion_embedding (and actor_trunk_out)
+            next_obs_td = self.model._actor.mu(next_obs_td)
+        
+        # Use critic to get next value
         next_output_td = self.model._critic(next_obs_td)
         next_value = next_output_td["value"] * (1 - terminated.float()).unsqueeze(-1)
         self.experience_buffer.update_data("next_value", step, next_value)

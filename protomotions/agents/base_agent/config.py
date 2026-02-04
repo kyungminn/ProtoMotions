@@ -114,6 +114,9 @@ class BaseAgentConfig(ConfigBuilder):
 
     training_early_termination: Optional[int] = None
 
+    # Logging configuration (match PBHC: logging_interval 25)
+    logging_interval: int = 25  # Log to wandb/console every N epochs (0 = every epoch)
+
     # Checkpoint saving configuration
     save_epoch_checkpoint_every: Optional[int] = (
         1000  # Save epoch_xxx.ckpt every N epochs (None = disabled)

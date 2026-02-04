@@ -223,6 +223,24 @@ def create_parser():
         help="Enable Weights & Biases logging",
     )
     parser.add_argument(
+        "--wandb-project",
+        type=str,
+        default="protomotions",
+        help="Weights & Biases project name",
+    )
+    parser.add_argument(
+        "--wandb-group",
+        type=str,
+        default=None,
+        help="Weights & Biases group name for organizing runs",
+    )
+    parser.add_argument(
+        "--wandb-entity",
+        type=str,
+        default="draftrec",
+        help="Weights & Biases entity (team or username)",
+    )
+    parser.add_argument(
         "--use-slurm",
         action="store_true",
         default=False,
@@ -707,11 +725,11 @@ def main():
                 "_target_": "lightning.pytorch.loggers.WandbLogger",
                 "name": args.experiment_name,
                 "save_dir": save_dir,
-                "project": "physical_animation",
+                "project": args.wandb_project,
                 "tags": None,
-                "group": None,
+                "group": args.wandb_group,
                 "id": wandb_id,
-                "entity": None,
+                "entity": args.wandb_entity,
                 "resume": "allow",
             }
         )

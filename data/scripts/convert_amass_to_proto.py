@@ -531,8 +531,8 @@ def main(
                     # Skip the normal processing since we handled the segment
                     continue
                 else:
-                    print(f"No timing config found for {motion_key}")
-                    continue
+                    # No timing config - process full motion instead of skipping
+                    print(f"No timing config found for {motion_key}, processing full motion")
 
             # Process the full motion using the same function
             process_motion_segment(

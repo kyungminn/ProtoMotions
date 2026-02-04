@@ -10,3 +10,15 @@ results/*
 **/.DS_Store
 
 output/
+videos/*
+wandb/*
+# Ignore entire data/ so "git add ." doesn't scan 181GB/300k+ files
+data/
+!data/motions/
+!data/pretrained_models/
+!data/scripts/
+!data/smpl/
+!data/static/
+!data/yaml_files/
+!data/__init__.py
+isaacgym/

@@ -19,6 +19,7 @@ Computes observations related to motion tracking, including:
 - Phase information (sin/cos of motion phase)
 - Time remaining in motion
 - Target poses (future/reference poses)
+- Future motion targets (for motion encoder)
 """
 
 import torch
@@ -30,9 +31,10 @@ from protomotions.envs.utils.target_poses import (
 )
 from protomotions.components.pose_lib import build_body_ids_tensor
 from protomotions.envs.obs.config import MimicObsConfig, FuturePoseType
+from protomotions.envs.obs.future_motion_obs import FutureMotionObs
 from protomotions.simulator.base_simulator.simulator_state import RobotState
 
-from typing import TYPE_CHECKING, Dict
+from typing import TYPE_CHECKING, Dict, Optional
 
 if TYPE_CHECKING:
     from protomotions.envs.mimic.env import Mimic
@@ -49,6 +51,7 @@ class MimicObs:
     """
 
     env: Mimic
+    future_motion_obs: Optional[FutureMotionObs]
 
     def __init__(self, config: MimicObsConfig, env: Mimic):
         self.config = config
@@ -86,7 +89,15 @@ class MimicObs:
                 )
 
             self.mimic_target_poses = None
-            
+
+        # Initialize future motion observations if enabled
+        # Use getattr for backward compatibility when config has no future_motion_obs (e.g. basic mlp.py)
+        future_obs_cfg = getattr(self.config, "future_motion_obs", None)
+        if future_obs_cfg is not None and future_obs_cfg.enabled:
+            self.future_motion_obs = FutureMotionObs(future_obs_cfg, env)
+        else:
+            self.future_motion_obs = None
+
         self._initialized = False
 
     def compute_observations(self, env_ids: torch.Tensor):
@@ -123,6 +134,10 @@ class MimicObs:
                     device=self.env.device,
                 )
             self.mimic_target_poses[env_ids] = target_poses
+
+        # Compute future motion observations if enabled
+        if self.future_motion_obs is not None:
+            self.future_motion_obs.compute_observations(env_ids)
 
     def get_phase_obs(
         self, motion_ids: torch.Tensor, motion_times: torch.Tensor
@@ -405,7 +420,7 @@ class MimicObs:
         """Get mimic observation dictionary.
 
         Returns:
-            Dictionary with enabled mimic observations (phase, time_left, target_poses)
+            Dictionary with enabled mimic observations (phase, time_left, target_poses, future_motion_targets)
         """
         obs = {}
         
@@ -418,4 +433,7 @@ class MimicObs:
             obs["mimic_time_left"] = self.mimic_time_left.clone()
         if self.config.mimic_target_pose.enabled:
             obs["mimic_target_poses"] = self.mimic_target_poses.clone()
+        if self.future_motion_obs is not None:
+            future_obs = self.future_motion_obs.get_obs()
+            obs.update(future_obs)
         return obs

@@ -429,8 +429,32 @@ class IsaacLabSimulator(Simulator):
                 :, self._domain_randomization["center_of_mass"]["body_indices"], :3
             ] += self._domain_randomization["center_of_mass"]["com"].to(coms.device)
 
-            # Set the new comsfa
+            # Set the new coms
             self._robot.root_physx_view.set_coms(coms, all_env_ids)
+        
+        if (
+            self._domain_randomization is not None
+            and "pd_gain" in self._domain_randomization
+        ):
+            # Apply PD gain randomization by modifying the gains
+            # _common_p_gains and _common_d_gains are already (num_envs, num_dofs)
+            # Store original gains (per-env) if not already stored
+            if not hasattr(self, "_original_p_gains"):
+                # Store the base gains (first env) and expand to all envs
+                self._original_p_gains = self._common_p_gains[0:1].clone().repeat(self.num_envs, 1)
+                self._original_d_gains = self._common_d_gains[0:1].clone().repeat(self.num_envs, 1)
+            
+            # Apply randomized multipliers to the gains
+            dof_indices = self._domain_randomization["pd_gain"]["dof_indices"]
+            kp_multipliers = self._domain_randomization["pd_gain"]["kp_multipliers"]
+            kd_multipliers = self._domain_randomization["pd_gain"]["kd_multipliers"]
+            
+            self._common_p_gains[:, dof_indices] = (
+                self._original_p_gains[:, dof_indices] * kp_multipliers
+            )
+            self._common_d_gains[:, dof_indices] = (
+                self._original_d_gains[:, dof_indices] * kd_multipliers
+            )
 
     # =====================================================
     # Group 3: Simulation Steps & State Management
@@ -441,11 +465,59 @@ class IsaacLabSimulator(Simulator):
         """
         for idx in range(self.decimation):
             self._apply_control()
+            self._apply_push_robots_if_needed()
             self._scene.write_data_to_sim()
             self._sim.step(render=False)
             if (idx + 1) % self.decimation == 0 and not self.headless:
                 self._sim.render()
             self._scene.update(dt=self._sim.get_physics_dt())
+
+    def _apply_push_robots_if_needed(self) -> None:
+        """Apply random pushes to robots based on push interval (PBHC style)."""
+        if (
+            self._domain_randomization is not None
+            and "push_robots" in self._domain_randomization
+        ):
+            push_config = self._domain_randomization["push_robots"]
+            dt = self._sim.get_physics_dt()
+            
+            # Update current time
+            push_config["current_time"] += dt
+            
+            # Check which environments need to be pushed
+            envs_to_push = push_config["current_time"] >= push_config["next_push_time"]
+            
+            if envs_to_push.any():
+                # Get environment IDs to push
+                env_ids_to_push = envs_to_push.nonzero(as_tuple=False).squeeze(-1)
+                num_envs_to_push = len(env_ids_to_push)
+                
+                # IsaacLab expects root_vel_w shape [N, 6] (3 lin + 3 ang)
+                root_lin = self._robot.data.root_lin_vel_w[env_ids_to_push].clone()
+                root_ang = self._robot.data.root_ang_vel_w[env_ids_to_push].clone()
+                
+                # Generate random push velocities in XY plane
+                push_angles = torch.rand(num_envs_to_push, device=self.device) * 2 * torch.pi
+                push_magnitudes = torch.rand(num_envs_to_push, device=self.device) * push_config["max_push_vel_xy"]
+                
+                push_vel_x = push_magnitudes * torch.cos(push_angles)
+                push_vel_y = push_magnitudes * torch.sin(push_angles)
+                
+                # Apply push to linear velocity only
+                root_lin[:, 0] += push_vel_x
+                root_lin[:, 1] += push_vel_y
+                
+                # Concatenate [lin_vel, ang_vel] -> [N, 6] for write_root_velocity_to_sim
+                root_vel_6d = torch.cat([root_lin, root_ang], dim=-1)
+                self._robot.write_root_velocity_to_sim(root_vel_6d, env_ids=env_ids_to_push)
+                
+                # Reset timers for pushed environments
+                push_interval_min, push_interval_max = push_config["push_interval_s"]
+                push_config["next_push_time"][envs_to_push] = (
+                    push_config["current_time"][envs_to_push]
+                    + torch.rand(num_envs_to_push, device=self.device) * (push_interval_max - push_interval_min)
+                    + push_interval_min
+                )
 
     def _apply_simulator_pd_targets(self, pd_targets: torch.Tensor) -> None:
         """Applies PD position targets using IsaacLab's internal PD controller."""

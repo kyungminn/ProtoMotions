@@ -14,7 +14,14 @@
 # limitations under the License.
 #
 from protomotions.robot_configs.base import RobotConfig
-from protomotions.simulator.base_simulator.config import SimulatorConfig
+from protomotions.simulator.base_simulator.config import (
+    SimulatorConfig,
+    FrictionDomainRandomizationConfig,
+    CenterOfMassDomainRandomizationConfig,
+    PDGainDomainRandomizationConfig,
+    PushRobotsDomainRandomizationConfig,
+    DomainRandomizationConfig,
+)
 from protomotions.envs.mimic.config import MimicEnvConfig
 from protomotions.agents.ppo.config import PPOAgentConfig
 import argparse
@@ -32,9 +39,44 @@ Uses early termination on tracking error and bootstrapping at episode end.
 def configure_robot_and_simulator(
     robot_cfg: RobotConfig, simulator_cfg: SimulatorConfig, args: argparse.Namespace
 ):
-    """Configure robot to add contact sensors for foot contact tracking."""
+    """Configure robot and simulator with contact sensors and domain randomization (PBHC style)."""
     robot_cfg.update_fields(
         contact_bodies=["all_left_foot_bodies", "all_right_foot_bodies"]
+    )
+    
+    # Domain randomization configuration (based on PBHC main.yaml)
+    simulator_cfg.domain_randomization = DomainRandomizationConfig(
+        # PD Gain randomization (PBHC: kp_range [0.9, 1.1], kd_range [0.9, 1.1])
+        pd_gain=PDGainDomainRandomizationConfig(
+            kp_range=(0.9, 1.1),
+            kd_range=(0.9, 1.1),
+            dof_names=[".*"],
+            dof_indices=None,
+        ),
+        # Friction randomization (PBHC: friction_range [0.2, 1.2])
+        friction=FrictionDomainRandomizationConfig(
+            num_buckets=64,
+            static_friction_range=(0.2, 1.2),
+            dynamic_friction_range=(0.2, 1.2),
+            restitution_range=(0.0, 1.0),
+            body_names=[".*"],
+            body_indices=None,
+        ),
+        # Center of mass randomization (PBHC: x/y [-0.05, 0.05], z [-0.01, 0.01])
+        center_of_mass=CenterOfMassDomainRandomizationConfig(
+            com_range={
+                "x": (-0.05, 0.05),
+                "y": (-0.05, 0.05),
+                "z": (-0.01, 0.01),
+            },
+            body_names=robot_cfg.common_naming_to_robot_body_names["torso_body_name"],
+            body_indices=None,
+        ),
+        # Push robots (PBHC: push_interval_s [5, 10], max_push_vel_xy 0.1)
+        push_robots=PushRobotsDomainRandomizationConfig(
+            push_interval_s=(5.0, 10.0),
+            max_push_vel_xy=0.1,
+        ),
     )
 
 

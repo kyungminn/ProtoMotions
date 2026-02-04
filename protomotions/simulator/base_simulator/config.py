@@ -151,12 +151,39 @@ class CenterOfMassDomainRandomizationConfig(ConfigBuilder):
 
 
 @dataclass
+class PDGainDomainRandomizationConfig(ConfigBuilder):
+    """Configuration for PD gain randomization."""
+
+    kp_range: Tuple[float, float]
+    kd_range: Tuple[float, float]
+    dof_names: Optional[List[str]] = None
+    dof_indices: Optional[List[int]] = None
+
+    def __post_init__(self):
+        """Validate that dof_names and dof_indices are not both provided."""
+        if self.dof_names is not None and self.dof_indices is not None:
+            raise ValueError("Only one of dof_names or dof_indices must be provided.")
+        if self.dof_names is None and self.dof_indices is None:
+            raise ValueError("Either dof_names or dof_indices must be provided.")
+
+
+@dataclass
+class PushRobotsDomainRandomizationConfig(ConfigBuilder):
+    """Configuration for pushing robots (external disturbances)."""
+
+    push_interval_s: Tuple[float, float]  # Min and max time between pushes
+    max_push_vel_xy: float  # Maximum push velocity in XY plane
+
+
+@dataclass
 class DomainRandomizationConfig(ConfigBuilder):
     """Configuration for domain randomization."""
 
     action_noise: Optional[ActionNoiseDomainRandomizationConfig] = None
     friction: Optional[FrictionDomainRandomizationConfig] = None
     center_of_mass: Optional[CenterOfMassDomainRandomizationConfig] = None
+    pd_gain: Optional[PDGainDomainRandomizationConfig] = None
+    push_robots: Optional[PushRobotsDomainRandomizationConfig] = None
 
 
 @dataclass

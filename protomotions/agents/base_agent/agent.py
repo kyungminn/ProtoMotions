@@ -47,6 +47,7 @@ from lightning.fabric import Fabric
 from tensordict import TensorDict
 
 from protomotions.utils.hydra_replacement import get_class
+from protomotions.utils.rotations import quat_rotate_inverse
 
 from protomotions.agents.utils.metering import TimeReport, TensorAverageMeterDict
 from protomotions.agents.utils.data import DictDataset, ExperienceBuffer
@@ -58,6 +59,25 @@ from protomotions.agents.base_agent.config import BaseAgentConfig
 from protomotions.agents.utils.training import aggregate_scalar_metrics
 
 log = logging.getLogger(__name__)
+
+
+def _get_feet_indices(env) -> Optional[torch.Tensor]:
+    """Resolve feet body indices from env.robot_config.contact_bodies.
+    contact_bodies can be a list (e.g. ['all_left_foot_bodies', 'all_right_foot_bodies'])
+    or an object with attribute all_foot_bodies. Returns None if not available.
+    """
+    if not hasattr(env, "robot_config") or not hasattr(env, "_resolve_body_indices"):
+        return None
+    contact_bodies = getattr(env.robot_config, "contact_bodies", None)
+    if contact_bodies is None:
+        return None
+    if isinstance(contact_bodies, (list, tuple)) and len(contact_bodies) > 0:
+        return env._resolve_body_indices(contact_bodies)
+    feet_names = getattr(contact_bodies, "all_foot_bodies", None)
+    if feet_names is not None:
+        names_list = [feet_names] if isinstance(feet_names, str) else feet_names
+        return env._resolve_body_indices(names_list)
+    return None
 
 
 class BaseAgent:
@@ -694,6 +714,9 @@ class BaseAgent:
                     extras_mean_std_dict[f"{key}_mean"] = extra_val.mean()
                     # extras_mean_std_dict[f"{key}_std"] = extra_val.std()
         self.episode_env_tensors.add(extras_mean_std_dict)
+        
+        # Store extras for eval metrics computation
+        self._last_extras = extras
 
         self.experience_buffer.update_data("dones", step, dones)
 
@@ -764,6 +787,133 @@ class BaseAgent:
         # Perform a single optimization step and return the log dictionary
         pass
 
+    def _compute_and_log_eval_metrics(self) -> Dict:
+        """Compute and return evaluation metrics during training.
+        
+        Computation strategy:
+        - Action-based metrics (smoothness, rate): Averaged over ROLLOUT TRAJECTORY and ALL ENVS
+        - State-based metrics (slippage, contact, tracking): INSTANTANEOUS snapshot, averaged over ALL ENVS
+        
+        Returns:
+            Dictionary of eval metrics to log.
+        """
+        eval_metrics = {}
+        
+        try:
+            # Get data from experience buffer (last rollout trajectory)
+            actions = self.experience_buffer.action  # [num_steps, num_envs, num_actions]
+            
+            # === Trajectory-based metrics (averaged over rollout) ===
+            
+            # 1. Action smoothness (jerk): (action_t - 2*action_t-1 + action_t-2)^2
+            if actions.shape[0] >= 3:
+                action_jerk = actions[2:] - 2 * actions[1:-1] + actions[:-2]
+                action_smoothness = (action_jerk ** 2).mean().item()
+                eval_metrics["EvalMetrics/action_smoothness"] = action_smoothness
+            
+            # 2. Action rate: |action_t - action_t-1|
+            if actions.shape[0] >= 2:
+                action_rate = torch.abs(actions[1:] - actions[:-1]).mean().item()
+                eval_metrics["EvalMetrics/action_rate"] = action_rate
+            
+            # === Instantaneous metrics (current env state snapshot) ===
+            
+            # Get current robot state from simulator
+            current_state = self.env.simulator.get_robot_state()
+            
+            # 3. Foot slippage (instantaneous)
+            # contact_bodies can be a list (e.g. ["all_left_foot_bodies", "all_right_foot_bodies"]) or an object with all_foot_bodies
+            feet_indices = _get_feet_indices(self.env)
+            if feet_indices is not None and len(feet_indices) > 0 and current_state.rigid_body_contact_forces is not None:
+                is_contact = torch.norm(current_state.rigid_body_contact_forces[:, feet_indices, :], dim=-1) > 1.0
+                foot_vel = current_state.rigid_body_vel[:, feet_indices, :2]  # XY velocity
+                foot_planar_velocity = torch.linalg.norm(foot_vel, dim=-1)
+                slippage = (is_contact.float() * foot_planar_velocity).mean().item()
+                eval_metrics["EvalMetrics/foot_slippage_instantaneous"] = slippage
+            
+            # 4. Contact force (instantaneous)
+            if feet_indices is not None and len(feet_indices) > 0 and current_state.rigid_body_contact_forces is not None:
+                contact_forces = torch.norm(current_state.rigid_body_contact_forces[:, feet_indices, :], dim=-1)
+                eval_metrics["EvalMetrics/contact_force_mean"] = contact_forces.mean().item()
+                eval_metrics["EvalMetrics/contact_force_std"] = contact_forces.std().item()
+            
+            # 5. Joint acceleration (instantaneous, compared to previous iteration)
+            if not hasattr(self, '_prev_dof_vel_for_metrics'):
+                self._prev_dof_vel_for_metrics = current_state.dof_vel.clone()
+            else:
+                joint_acc = torch.abs(current_state.dof_vel - self._prev_dof_vel_for_metrics) / self.env.dt
+                eval_metrics["EvalMetrics/joint_acceleration"] = joint_acc.mean().item()
+                self._prev_dof_vel_for_metrics = current_state.dof_vel.clone()
+            
+            # === Motion tracking metrics (computed directly from env and motion lib) ===
+            
+            # 6. Base angular velocity error, motion_tracking_global, motion_tracking_local
+            if hasattr(self.env, 'motion_manager') and self.env.motion_manager is not None:
+                try:
+                    # Get reference state from motion library
+                    ref_state = self.env.motion_lib.get_motion_state(
+                        self.env.motion_manager.motion_ids, 
+                        self.env.motion_manager.motion_times
+                    )
+                    
+                    # Base angular velocity error
+                    # ref_state.rigid_body_ang_vel[:, 0, :] is the root angular velocity
+                    ref_base_ang_vel = ref_state.rigid_body_ang_vel[:, 0, :]  # [num_envs, 3]
+                    cur_base_ang_vel = current_state.rigid_body_ang_vel[:, 0, :]  # [num_envs, 3]
+                    base_ang_vel_error = torch.norm(ref_base_ang_vel - cur_base_ang_vel, dim=-1).mean().item()
+                    eval_metrics["EvalMetrics/base_ang_vel_error"] = base_ang_vel_error
+                    
+                    # Motion tracking global: global body position error (same as mimic env's gt_err)
+                    # Apply spawn offset to ref_state like mimic env does
+                    ref_gt = ref_state.rigid_body_pos.clone()
+                    if hasattr(self.env, 'get_spawn_to_ref_pose_offset_with_terrain_height_correction'):
+                        ref_gt += self.env.get_spawn_to_ref_pose_offset_with_terrain_height_correction(ref_gt)
+                    cur_gt = current_state.rigid_body_pos
+                    
+                    # Global tracking error: sqrt(sum((ref - cur)^2)) per body, then mean over bodies and envs
+                    # This matches mimic env's gt_per_joint_err calculation
+                    gt_per_joint_err = (ref_gt - cur_gt).pow(2).sum(-1).sqrt()  # [num_envs, num_bodies]
+                    motion_tracking_global = gt_per_joint_err.mean().item()  # mean over all envs and bodies
+                    eval_metrics["EvalMetrics/motion_tracking_global"] = motion_tracking_global
+                    
+                    # Motion tracking local: local body position error (root-relative with rotation)
+                    # Transform to proper local frame using root rotation
+                    ref_root_pos = ref_gt[:, 0:1, :]  # [num_envs, 1, 3]
+                    cur_root_pos = cur_gt[:, 0:1, :]  # [num_envs, 1, 3]
+                    ref_root_rot = ref_state.rigid_body_rot[:, 0, :]  # [num_envs, 4] (XYZW)
+                    cur_root_rot = current_state.rigid_body_rot[:, 0, :]  # [num_envs, 4] (XYZW)
+                    
+                    # Apply inverse root rotation to transform to local frame
+                    # quat_rotate_inverse expects (num_envs, 4) and (num_envs, num_bodies, 3)
+                    ref_root_rot_repeat = ref_root_rot.unsqueeze(1).expand(-1, ref_gt.shape[1], -1)  # [num_envs, num_bodies, 4]
+                    cur_root_rot_repeat = cur_root_rot.unsqueeze(1).expand(-1, cur_gt.shape[1], -1)  # [num_envs, num_bodies, 4]
+                    
+                    # Flatten for quat_rotate_inverse: (num_envs * num_bodies, 4) and (num_envs * num_bodies, 3)
+                    num_bodies = ref_gt.shape[1]
+                    ref_root_rot_flat = ref_root_rot_repeat.reshape(-1, 4)
+                    cur_root_rot_flat = cur_root_rot_repeat.reshape(-1, 4)
+                    ref_pos_diff_flat = (ref_gt - ref_root_pos).reshape(-1, 3)
+                    cur_pos_diff_flat = (cur_gt - cur_root_pos).reshape(-1, 3)
+                    
+                    ref_local_flat = quat_rotate_inverse(ref_root_rot_flat, ref_pos_diff_flat, w_last=True)
+                    cur_local_flat = quat_rotate_inverse(cur_root_rot_flat, cur_pos_diff_flat, w_last=True)
+                    
+                    ref_local = ref_local_flat.reshape(ref_gt.shape[0], num_bodies, 3)
+                    cur_local = cur_local_flat.reshape(cur_gt.shape[0], num_bodies, 3)
+                    
+                    local_per_joint_err = (ref_local - cur_local).pow(2).sum(-1).sqrt()  # [num_envs, num_bodies]
+                    motion_tracking_local = local_per_joint_err.mean().item()  # mean over all envs and bodies
+                    eval_metrics["EvalMetrics/motion_tracking_local"] = motion_tracking_local
+                    
+                except Exception as e:
+                    log.debug(f"Could not compute motion tracking metrics: {e}")
+                                
+        except Exception as e:
+            # Don't let eval metrics crash training
+            log.warning(f"Could not compute some eval metrics: {e}")
+        
+        return eval_metrics
+
     def post_epoch_logging(self, training_log_dict: Dict):
         end_time = time.time()
 
@@ -771,7 +921,11 @@ class BaseAgent:
         episode_reward_dict = self.episode_reward_meter.mean_and_clear()
         episode_length_dict = self.episode_length_meter.mean_and_clear()
 
+        # Epoch index we just finished (before increment in fit(), current_epoch was incremented after this)
+        epoch_just_finished = self.current_epoch - 1
         log_dict = {
+            "info/global_step": torch.tensor(self.step_count),
+            "info/epoch": torch.tensor(epoch_just_finished),
             "info/episode_length": episode_length_dict.get("episode_length", 0),
             "info/episode_reward": episode_reward_dict.get("episode_reward", 0),
             "info/frames": torch.tensor(self.step_count),
@@ -790,6 +944,10 @@ class BaseAgent:
                 self.experience_buffer.unnormalized_rewards.mean().item()
             )
 
+        # Add eval metrics
+        eval_metrics = self._compute_and_log_eval_metrics()
+        log_dict.update(eval_metrics)
+
         env_log_dict = self.episode_env_tensors.mean_and_clear()
         env_log_dict = {f"env/{k}": v for k, v in env_log_dict.items()}
         if len(env_log_dict) > 0:
@@ -800,8 +958,12 @@ class BaseAgent:
         # This ensures wandb reports representative metrics from all ranks, not just rank 0
         aggregated_log_dict = aggregate_scalar_metrics(log_dict, self.fabric)
 
-        # wandb logger does this: assert rank_zero_only.rank == 0
-        self.fabric.log_dict(aggregated_log_dict)
+        # Log every N epochs (match PBHC logging_interval: 25)
+        logging_interval = getattr(self.config, "logging_interval", 25)
+        if logging_interval <= 0 or (epoch_just_finished % logging_interval == 0):
+            # wandb/tensorboard use step for x-axis; pass global step (total env steps)
+            global_step = int(self.step_count) if isinstance(self.step_count, torch.Tensor) else self.step_count
+            self.fabric.log_dict(aggregated_log_dict, step=global_step)
 
     # -----------------------------
     # Helper Functions

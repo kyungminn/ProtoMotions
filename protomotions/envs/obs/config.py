@@ -288,6 +288,42 @@ class MaskedMimicObsConfig(ConfigBuilder):
 
 
 @dataclass
+class FutureMotionObsConfig(ConfigBuilder):
+    """Configuration for future motion target observations.
+    
+    This provides observations of future motion states for use with a motion encoder.
+    The observations include: root height, roll/pitch, base linear velocity, 
+    base yaw velocity, dof positions, and local key body positions.
+    
+    Key bodies are configurable and typically include elbow, wrist, knee, ankle, and head joints.
+    """
+    
+    enabled: bool = False
+    
+    # Number of future steps to sample for the motion encoder
+    # These are uniformly sampled from 1 to future_max_steps
+    future_num_steps: int = 20
+    future_max_steps: int = 95  # Maximum timesteps into the future to sample
+    
+    # Key bodies for local position observations
+    # Default: elbow, wrist_yaw, knee, ankle_roll, and head
+    # If not available, fallback to: shoulder_pitch, elbow, wrist_yaw, hip_pitch, knee, ankle_roll
+    key_body_names: List[str] = field(
+        default_factory=lambda: [
+            "left_elbow_link",
+            "right_elbow_link",
+            "left_wrist_yaw_link",
+            "right_wrist_yaw_link",
+            "left_knee_link",
+            "right_knee_link",
+            "left_ankle_roll_link",
+            "right_ankle_roll_link",
+            "head",
+        ]
+    )
+
+
+@dataclass
 class MimicObsConfig(ConfigBuilder):
     """Configuration for mimic observations."""
 
@@ -299,4 +335,7 @@ class MimicObsConfig(ConfigBuilder):
     )
     mimic_target_pose: MimicTargetPoseConfig = field(
         default_factory=MimicTargetPoseConfig
+    )
+    future_motion_obs: FutureMotionObsConfig = field(
+        default_factory=FutureMotionObsConfig
     )

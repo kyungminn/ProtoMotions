@@ -60,6 +60,8 @@ from protomotions.simulator.base_simulator.config import (
     ActionNoiseDomainRandomizationConfig,
     FrictionDomainRandomizationConfig,
     CenterOfMassDomainRandomizationConfig,
+    PDGainDomainRandomizationConfig,
+    PushRobotsDomainRandomizationConfig,
     get_matching_indices,
 )
 from protomotions.robot_configs.base import ControlType, RobotConfig
@@ -935,8 +937,9 @@ class Simulator(ABC):
             if dof_info.effort_limit is not None:
                 dof_effort_limits[dof_idx] = dof_info.effort_limit
 
-        self._common_p_gains = p_gains
-        self._common_d_gains = d_gains
+        # Expand gains to (num_envs, num_dofs) for per-environment randomization
+        self._common_p_gains = p_gains.unsqueeze(0).repeat(self.num_envs, 1)
+        self._common_d_gains = d_gains.unsqueeze(0).repeat(self.num_envs, 1)
         self._torque_limits_common = dof_effort_limits
 
     def _process_domain_randomization(self) -> None:
@@ -963,6 +966,18 @@ class Simulator(ABC):
             domain_randomization_dict["center_of_mass"] = (
                 self._process_center_of_mass_domain_randomization(
                     self.config.domain_randomization.center_of_mass
+                )
+            )
+        if self.config.domain_randomization.pd_gain is not None:
+            domain_randomization_dict["pd_gain"] = (
+                self._process_pd_gain_domain_randomization(
+                    self.config.domain_randomization.pd_gain
+                )
+            )
+        if self.config.domain_randomization.push_robots is not None:
+            domain_randomization_dict["push_robots"] = (
+                self._process_push_robots_domain_randomization(
+                    self.config.domain_randomization.push_robots
                 )
             )
 
@@ -1077,6 +1092,60 @@ class Simulator(ABC):
 
         com_dict = {"body_indices": body_indices, "com": com}
         return com_dict
+
+    def _process_pd_gain_domain_randomization(
+        self, domain_randomization: "PDGainDomainRandomizationConfig"
+    ) -> Dict[str, Any]:
+        """
+        Process PD gain domain randomization.
+        """
+        dof_indices = get_matching_indices(
+            self.robot_config.kinematic_info.dof_names,
+            domain_randomization.dof_names,
+            domain_randomization.dof_indices,
+        )
+        num_matching_dofs = len(dof_indices)
+        
+        # Randomize kp and kd gains
+        kp_multipliers = (
+            torch.rand(self.num_envs, num_matching_dofs, device=self.device)
+            * (domain_randomization.kp_range[1] - domain_randomization.kp_range[0])
+            + domain_randomization.kp_range[0]
+        )
+        kd_multipliers = (
+            torch.rand(self.num_envs, num_matching_dofs, device=self.device)
+            * (domain_randomization.kd_range[1] - domain_randomization.kd_range[0])
+            + domain_randomization.kd_range[0]
+        )
+        
+        pd_gain_dict = {
+            "dof_indices": dof_indices,
+            "kp_multipliers": kp_multipliers,
+            "kd_multipliers": kd_multipliers,
+        }
+        return pd_gain_dict
+
+    def _process_push_robots_domain_randomization(
+        self, domain_randomization: "PushRobotsDomainRandomizationConfig"
+    ) -> Dict[str, Any]:
+        """
+        Process push robots domain randomization.
+        """
+        # Initialize push timers for each environment
+        push_interval_min, push_interval_max = domain_randomization.push_interval_s
+        next_push_time = (
+            torch.rand(self.num_envs, device=self.device)
+            * (push_interval_max - push_interval_min)
+            + push_interval_min
+        )
+        
+        push_dict = {
+            "push_interval_s": domain_randomization.push_interval_s,
+            "max_push_vel_xy": domain_randomization.max_push_vel_xy,
+            "next_push_time": next_push_time,
+            "current_time": torch.zeros(self.num_envs, device=self.device),
+        }
+        return push_dict
 
     # -------------------------
     # 🎨 Group 6: Rendering & Visualization
